@@ -1,0 +1,224 @@
+import asyncio
+import json
+import logging
+import os
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List
+
+import aiohttp
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import CommandStart
+from aiogram.types import FSInputFile, KeyboardButton, Message, ReplyKeyboardMarkup
+from openai import OpenAI
+
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+JAMENDO_CLIENT_ID = os.getenv("JAMENDO_CLIENT_ID")
+UNSPLASH_ACCESS_KEY = os.getenv("UNSPLASH_ACCESS_KEY")
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN is not set")
+if not OPENAI_API_KEY:
+    raise RuntimeError("OPENAI_API_KEY is not set")
+if not JAMENDO_CLIENT_ID:
+    raise RuntimeError("JAMENDO_CLIENT_ID is not set")
+if not UNSPLASH_ACCESS_KEY:
+    raise RuntimeError("UNSPLASH_ACCESS_KEY is not set")
+
+MENU_KEYBOARD = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="Новий пост")],
+        [KeyboardButton(text="Опитування")],
+        [KeyboardButton(text="Скасувати")],
+    ],
+    resize_keyboard=True,
+)
+
+openai_client = OpenAI(api_key=OPENAI_API_KEY)
+active_tasks: Dict[int, asyncio.Task] = {}
+
+
+async def fetch_json(session: aiohttp.ClientSession, url: str, params: Dict[str, Any] | None = None,
+                     headers: Dict[str, str] | None = None) -> Dict[str, Any]:
+    async with session.get(url, params=params, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+        resp.raise_for_status()
+        return await resp.json()
+
+
+async def download_file(session: aiohttp.ClientSession, url: str, suffix: str) -> Path:
+    async with session.get(url, timeout=aiohttp.ClientTimeout(total=60)) as resp:
+        resp.raise_for_status()
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            while True:
+                chunk = await resp.content.read(1024 * 64)
+                if not chunk:
+                    break
+                tmp.write(chunk)
+            return Path(tmp.name)
+
+
+async def fetch_jamendo_tracks(session: aiohttp.ClientSession, limit: int = 2) -> List[Dict[str, str]]:
+    params = {
+        "client_id": JAMENDO_CLIENT_ID,
+        "format": "json",
+        "limit": str(limit),
+        "order": "popularity_total",
+        "tags": "chill,ambient",
+        "audioformat": "mp32",
+        "include": "musicinfo",
+    }
+    data = await fetch_json(session, "https://api.jamendo.com/v3.0/tracks", params=params)
+    results = data.get("results", [])
+    tracks = []
+    for item in results:
+        audio_url = item.get("audio")
+        if not audio_url:
+            continue
+        tracks.append(
+            {
+                "title": item.get("name", "Unknown"),
+                "artist": item.get("artist_name", "Unknown"),
+                "audio_url": audio_url,
+            }
+        )
+        if len(tracks) == limit:
+            break
+    if len(tracks) < limit:
+        raise RuntimeError("Not enough tracks returned from Jamendo")
+    return tracks
+
+
+async def fetch_unsplash_photo(session: aiohttp.ClientSession) -> Path:
+    headers = {"Authorization": f"Client-ID {UNSPLASH_ACCESS_KEY}"}
+    params = {"query": "music vibe", "orientation": "landscape"}
+    data = await fetch_json(session, "https://api.unsplash.com/photos/random", params=params, headers=headers)
+    image_url = data.get("urls", {}).get("regular")
+    if not image_url:
+        raise RuntimeError("Unsplash did not return an image URL")
+    return await download_file(session, image_url, ".jpg")
+
+
+def generate_quote() -> str:
+    prompt = (
+        "Створи атмосферну музичну цитату українською. "
+        "2–4 рядки, емоційно, без емодзі, без авторів, без лапок."
+    )
+    response = openai_client.responses.create(
+        model="gpt-4o-mini",
+        input=prompt,
+        temperature=0.9,
+    )
+    return response.output_text.strip()
+
+
+def generate_poll() -> Dict[str, Any]:
+    prompt = (
+        "Згенеруй музичне опитування українською у форматі JSON. "
+        "Виведи лише JSON без пояснень. Формат: "
+        "{\"question\": \"...\", \"options\": [\"...\", \"...\"]}. "
+        "2–4 варіанти відповіді, питання про настрій або жанр."
+    )
+    response = openai_client.responses.create(
+        model="gpt-4o-mini",
+        input=prompt,
+        temperature=0.8,
+    )
+    text = response.output_text.strip()
+    data = json.loads(text)
+    question = data.get("question")
+    options = data.get("options")
+    if not question or not isinstance(options, list) or not 2 <= len(options) <= 4:
+        raise RuntimeError("Invalid poll JSON from OpenAI")
+    return {"question": question, "options": options}
+
+
+async def handle_new_post(message: Message) -> None:
+    await message.answer("Готую пост...", reply_markup=MENU_KEYBOARD)
+    image_path: Path | None = None
+    audio_paths: List[Path] = []
+
+    async with aiohttp.ClientSession() as session:
+        tracks = await fetch_jamendo_tracks(session)
+        image_path = await fetch_unsplash_photo(session)
+        quote = await asyncio.to_thread(generate_quote)
+
+        await message.answer_photo(
+            photo=FSInputFile(image_path),
+            caption=quote,
+        )
+
+        for track in tracks:
+            audio_path = await download_file(session, track["audio_url"], ".mp3")
+            audio_paths.append(audio_path)
+            await message.answer_audio(
+                audio=FSInputFile(audio_path),
+                title=track["title"],
+                performer=track["artist"],
+            )
+
+    for path in audio_paths:
+        if path.exists():
+            path.unlink()
+    if image_path and image_path.exists():
+        image_path.unlink()
+
+
+async def handle_poll(message: Message) -> None:
+    await message.answer("Готую опитування...", reply_markup=MENU_KEYBOARD)
+    poll_data = await asyncio.to_thread(generate_poll)
+    await message.answer_poll(
+        question=poll_data["question"],
+        options=poll_data["options"],
+        is_anonymous=True,
+    )
+
+
+async def cancel_action(message: Message) -> None:
+    task = active_tasks.pop(message.from_user.id, None)
+    if task and not task.done():
+        task.cancel()
+    await message.answer("Дію скасовано.", reply_markup=MENU_KEYBOARD)
+
+
+def start_task(user_id: int, coro: asyncio.Future) -> None:
+    existing = active_tasks.get(user_id)
+    if existing and not existing.done():
+        return
+    active_tasks[user_id] = asyncio.create_task(coro)
+
+
+async def on_start(message: Message) -> None:
+    await message.answer(
+        "Вітаю! Оберіть дію:",
+        reply_markup=MENU_KEYBOARD,
+    )
+
+
+async def on_new_post(message: Message) -> None:
+    start_task(message.from_user.id, handle_new_post(message))
+
+
+async def on_poll(message: Message) -> None:
+    start_task(message.from_user.id, handle_poll(message))
+
+
+async def on_cancel(message: Message) -> None:
+    await cancel_action(message)
+
+
+async def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    bot = Bot(token=BOT_TOKEN)
+    dp = Dispatcher()
+
+    dp.message.register(on_start, CommandStart())
+    dp.message.register(on_new_post, F.text == "Новий пост")
+    dp.message.register(on_poll, F.text == "Опитування")
+    dp.message.register(on_cancel, F.text == "Скасувати")
+
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
